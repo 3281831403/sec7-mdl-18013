@@ -39,7 +39,7 @@ def _length(data, offset, info):
     if info < 24:
         return info, offset
     if info == 31:
-        return 0, offset
+        raise _bad("cbor", "indefinite length items are not allowed")
     if info not in _LENGTH_SIZES:
         raise _bad("cbor", "reserved additional information")
     size = _LENGTH_SIZES[info]
@@ -62,7 +62,7 @@ def _decode_at(data, offset, depth):
             return None, offset
         raise _bad("cbor", "unsupported simple value")
     if major == 6:
-        return _decode_at(data, offset, depth + 1)
+        raise _bad("cbor", "tagged items are not allowed")
     length, offset = _length(data, offset, info)
     if major == 0:
         return length, offset
@@ -85,10 +85,18 @@ def _decode_at(data, offset, depth):
         return items, offset
     if major == 5:
         mapping = {}
+        seen = set()
         for _ in range(length):
             key, offset = _decode_at(data, offset, depth + 1)
             value, offset = _decode_at(data, offset, depth + 1)
-            mapping[key] = value
+            encoded_key = encode_cbor(key)
+            if encoded_key in seen:
+                raise _bad("cbor", "duplicate map key")
+            seen.add(encoded_key)
+            try:
+                mapping[key] = value
+            except TypeError as exc:
+                raise _bad("cbor", "unsupported map key") from exc
         return mapping, offset
     raise _bad("cbor", "unsupported major type")
 
@@ -147,7 +155,7 @@ def element_digest(element_id, value, algorithm="SHA-256"):
         raise ValueError("element identifier must be text")
     if algorithm not in _DIGESTS:
         raise _bad("mso", "unsupported digest algorithm")
-    return _DIGESTS[algorithm](element_id.encode("utf-8") + encode_cbor(value)).digest()
+    return _DIGESTS[algorithm](encode_cbor([element_id, value])).digest()
 
 
 def parse_cose_sign1(raw):
@@ -177,11 +185,12 @@ def parse_device_request(raw):
     request = decode_cbor(raw) if isinstance(raw, (bytes, bytearray)) else raw
     if not isinstance(request, dict):
         raise _bad("request", "device request must be a map")
-    if not isinstance(request.get("version"), str):
-        raise _bad("request", "device request must carry a version")
+    if request.get("version") != "1.0":
+        raise _bad("request", "unsupported device request version")
     entries = request.get("docRequests")
     if not isinstance(entries, list) or not entries:
         raise _bad("request", "doc requests must be a non empty array")
+    normalised_entries = []
     for entry in entries:
         if not isinstance(entry, dict):
             raise _bad("request", "doc request must be a map")
@@ -207,8 +216,8 @@ def parse_device_request(raw):
                 if not isinstance(identifier, str) or not identifier:
                     raise _bad("request", "element identifier must be text")
             normalised[namespace] = list(identifiers)
-        return {"docType": doc_type, "nameSpaces": normalised}
-    raise _bad("request", "no doc request was usable")
+        normalised_entries.append({"docType": doc_type, "nameSpaces": normalised})
+    return normalised_entries[0]
 
 
 def validate_mso(mso, doc_type, now, max_skew=0):
@@ -219,7 +228,10 @@ def validate_mso(mso, doc_type, now, max_skew=0):
         raise _bad("mso", "unsupported mso version")
     if mso.get("digestAlgorithm") not in _DIGESTS:
         raise _bad("mso", "unsupported digest algorithm")
-    if str(mso.get("docType", "")).lower() != str(doc_type or "").lower():
+    mso_doc_type = mso.get("docType")
+    if not isinstance(mso_doc_type, str) or not mso_doc_type:
+        raise _bad("doctype", "mso must carry a doc type")
+    if mso_doc_type != doc_type:
         raise _bad("doctype", "doc type mismatch")
     digests = mso.get("valueDigests")
     if not isinstance(digests, dict) or not digests:
@@ -240,7 +252,7 @@ def validate_mso(mso, doc_type, now, max_skew=0):
         raise _bad("mso", "mso was signed after it became valid")
     if int(now) + max_skew < start:
         raise _bad("validity", "not yet valid")
-    if int(now) > end + max_skew:
+    if int(now) + max_skew >= end:
         raise _bad("validity", "expired")
     return mso
 
@@ -265,7 +277,7 @@ def _check_device_signature(signature, policy):
     recorded = cose["unprotected"].get("transcriptHash")
     if not isinstance(recorded, (bytes, bytearray)):
         raise _bad("device-signature", "signature must carry a transcript hash")
-    if not bytes(recorded):
+    if bytes(recorded) != bytes(expected):
         raise _bad("device-signature", "transcript hash mismatch")
     return cose
 
@@ -273,7 +285,7 @@ def _check_device_signature(signature, policy):
 def _check_document(entry, doc_type, wanted, now, policy):
     if not isinstance(entry, dict):
         raise _bad("response", "document must be a map")
-    if not isinstance(entry.get("docType"), str):
+    if not isinstance(entry.get("docType"), str) or not entry["docType"]:
         raise _bad("doctype", "document must carry a doc type")
     try:
         cose = parse_cose_sign1(entry.get("issuerAuth"))
@@ -284,16 +296,20 @@ def _check_document(entry, doc_type, wanted, now, policy):
     mso = decode_cbor(cose["payload"])
     if not isinstance(mso, dict):
         raise _bad("mso", "mso must be a map")
-    if cose["unprotected"].get("docType") != mso.get("docType"):
+    mso_doc_type = mso.get("docType")
+    if cose["unprotected"].get("docType") != mso_doc_type:
         raise _bad("doctype", "issuer header and mso disagree")
-    if entry["docType"] != mso["docType"]:
+    if entry["docType"] != mso_doc_type:
         raise _bad("doctype", "document and mso disagree")
     validate_mso(mso, doc_type, now, int(policy.get("max_skew", 0)))
     namespaces = entry.get("nameSpaces")
     if not isinstance(namespaces, dict):
         raise _bad("response", "document must carry namespaces")
+    wanted = wanted or {}
     disclosed = {}
     for namespace, identifiers in namespaces.items():
+        if namespace not in wanted:
+            raise _bad("element", "unrequested namespace was disclosed")
         if not isinstance(identifiers, list):
             raise _bad("response", "namespace items must be an array")
         by_id = {}
@@ -301,10 +317,12 @@ def _check_document(entry, doc_type, wanted, now, policy):
             if not isinstance(item, dict):
                 raise _bad("response", "signed item must be a map")
             identifier = item.get("elementIdentifier")
+            if not isinstance(identifier, str) or not identifier:
+                raise _bad("element", "element identifier must be text")
             if identifier in by_id:
                 raise _bad("response", "duplicate element identifier")
             by_id[identifier] = item
-        requested = (wanted or {}).get(namespace, [])
+        requested = wanted[namespace]
         for identifier in by_id:
             if identifier not in requested:
                 raise _bad("element", "unrequested element was disclosed")
@@ -321,11 +339,17 @@ def _check_document(entry, doc_type, wanted, now, policy):
             recorded = store.get(digest_id)
             if not isinstance(recorded, (bytes, bytearray)):
                 raise _bad("digest", "element digest is not recorded")
-            if not bytes(recorded):
+            actual = element_digest(
+                identifier, item.get("elementValue"), mso.get("digestAlgorithm")
+            )
+            if actual != bytes(recorded):
                 raise _bad("digest", "element digest mismatch")
         disclosed[namespace] = {
             identifier: by_id[identifier].get("elementValue") for identifier in requested
         }
+    for namespace in wanted:
+        if namespace not in namespaces:
+            raise _bad("element", "requested namespace is missing")
     return {"docType": mso["docType"], "elements": disclosed}
 
 
@@ -341,7 +365,7 @@ def verify_device_response(response, request, policy):
         return _fail("cbor", "malformed")
     if document.get("version") != "1.0":
         return _fail("response", "version")
-    if document.get("status", 0) == 2:
+    if document.get("status") != 0:
         return _fail("response", "status")
     documents = document.get("documents")
     if not isinstance(documents, list) or not documents:
@@ -350,11 +374,11 @@ def verify_device_response(response, request, policy):
     if isinstance(now, bool) or not isinstance(now, int):
         raise ValueError("policy must carry an integer now")
     try:
-        _check_device_signature(document.get("deviceSignature"), policy)
         released = [
             _check_document(entry, request.get("docType"), request.get("nameSpaces"), now, policy)
             for entry in documents
         ]
+        _check_device_signature(document.get("deviceSignature"), policy)
     except _Reject as exc:
         return _fail(exc.stage, exc.reason)
     return {"ok": True, "reason": None, "stage": "emit", "documents": released}
